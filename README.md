@@ -1,3 +1,5 @@
+Proyecto realizado con apoyo de Claude Code
+
 # Extracción y almacenamiento seguro de datos vía API
 
 Script en Python que consulta [PokeAPI](https://pokeapi.co/), limpia la respuesta
