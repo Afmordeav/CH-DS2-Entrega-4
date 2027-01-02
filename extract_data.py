@@ -1,9 +1,10 @@
-"""Extrae datos de Pokémon desde PokeAPI y los guarda en CSV y JSON."""
+"""Extrae los hospitales de Cali desde OpenStreetMap y los guarda en CSV y JSON."""
 
 import csv
 import json
 import os
 import sys
+import time
 from pathlib import Path
 
 import requests
@@ -13,112 +14,177 @@ BASE_DIR = Path(__file__).resolve().parent
 CSV_PATH = BASE_DIR / "data_extracted.csv"
 JSON_PATH = BASE_DIR / "data_extracted.json"
 
+# Los servidores de Overpass son compartidos y suelen estar ocupados.
+RETRY_STATUS = {429, 502, 503, 504}
+ROUND_WAITS = (0, 5, 15)  # segundos de espera antes de cada ronda de intentos
+
+# Overpass identifica el área de una relación sumando este número a su ID.
+AREA_ID_OFFSET = 3_600_000_000
+
 
 class ExtractionError(Exception):
     """Error esperable que se informa al usuario con un mensaje claro."""
-
-
-class NotFoundError(ExtractionError):
-    """El recurso solicitado no existe (HTTP 404)."""
 
 
 def load_config():
     """Lee la configuración desde las variables de entorno (.env)."""
     load_dotenv(BASE_DIR / ".env")
 
-    base_url = os.getenv("API_BASE_URL", "").strip().rstrip("/")
-    if not base_url:
-        raise ExtractionError(
-            "Falta la variable API_BASE_URL. Copia .env.example como .env."
-        )
+    config = {}
+    for name in ("OVERPASS_URLS", "USER_AGENT", "OSM_RELATION_ID"):
+        config[name] = os.getenv(name, "").strip()
+        if not config[name]:
+            raise ExtractionError(
+                f"Falta la variable {name}. Copia .env.example como .env."
+            )
 
     try:
-        limit = int(os.getenv("POKEMON_LIMIT", "50"))
-        timeout = float(os.getenv("REQUEST_TIMEOUT", "10"))
+        config["OSM_RELATION_ID"] = int(config["OSM_RELATION_ID"])
+        config["REQUEST_TIMEOUT"] = int(os.getenv("REQUEST_TIMEOUT", "60"))
     except ValueError as error:
         raise ExtractionError(
-            "POKEMON_LIMIT y REQUEST_TIMEOUT deben ser números."
+            "OSM_RELATION_ID y REQUEST_TIMEOUT deben ser números enteros."
         ) from error
-    if limit <= 0 or timeout <= 0:
+    if config["OSM_RELATION_ID"] <= 0 or config["REQUEST_TIMEOUT"] <= 0:
         raise ExtractionError(
-            "POKEMON_LIMIT y REQUEST_TIMEOUT deben ser mayores que cero."
+            "OSM_RELATION_ID y REQUEST_TIMEOUT deben ser mayores que cero."
         )
+    return config
 
-    return base_url, limit, timeout
+
+def build_query(relation_id, timeout):
+    """Arma la consulta: todo elemento amenity=hospital dentro del municipio."""
+    return (
+        f"[out:json][timeout:{timeout}];"
+        f"area({AREA_ID_OFFSET + relation_id})->.zona;"
+        'nwr["amenity"="hospital"](area.zona);'
+        "out center;"
+    )
 
 
-def get_json(session, url, timeout, params=None):
-    """Hace una petición GET y traduce cada fallo a un mensaje claro."""
-    try:
-        response = session.get(url, params=params, timeout=timeout)
-        response.raise_for_status()
-        return response.json()
-    except requests.exceptions.HTTPError as error:
+def request_json(url, query, user_agent, timeout):
+    """Hace una petición GET y devuelve el JSON, o lanza un error de requests."""
+    response = requests.get(
+        url,
+        params={"data": query},
+        headers={"User-Agent": user_agent},
+        timeout=timeout,
+    )
+    response.raise_for_status()
+    return response.json()
+
+
+def describe_error(error, timeout):
+    """Traduce un error de requests a un mensaje claro."""
+    if isinstance(error, requests.exceptions.HTTPError):
         status = error.response.status_code
         if status == 404:
-            raise NotFoundError(f"Recurso no encontrado (404): {url}") from error
+            return "no se encontró el servicio (404)"
+        if status == 429:
+            return "demasiadas peticiones (429)"
         if status >= 500:
-            raise ExtractionError(
-                f"La API tiene un problema interno ({status}). Intenta más tarde."
-            ) from error
-        raise ExtractionError(f"La API rechazó la petición ({status}): {url}") from error
-    except requests.exceptions.Timeout as error:
-        raise ExtractionError(f"La API no respondió en {timeout} segundos.") from error
-    except requests.exceptions.ConnectionError as error:
+            return f"servidor no disponible ({status})"
+        return f"petición rechazada ({status})"
+    if isinstance(error, requests.exceptions.Timeout):
+        return f"sin respuesta en {timeout} segundos"
+    if isinstance(error, requests.exceptions.ConnectionError):
+        return "no se pudo conectar"
+    if isinstance(error, requests.exceptions.JSONDecodeError):
+        return "la respuesta no es un JSON válido"
+    return f"la petición falló ({error})"
+
+
+def is_temporary(error):
+    """Indica si vale la pena volver a intentar con el mismo servidor."""
+    if isinstance(error, requests.exceptions.HTTPError):
+        return error.response.status_code in RETRY_STATUS
+    return False
+
+
+def fetch(config):
+    """Consulta los servidores en orden y reintenta los que estén ocupados."""
+    timeout = config["REQUEST_TIMEOUT"]
+    query = build_query(config["OSM_RELATION_ID"], timeout)
+    urls = [url.strip() for url in config["OVERPASS_URLS"].split(",") if url.strip()]
+
+    data = None
+    for wait in ROUND_WAITS:
+        if not urls:
+            break
+        if wait:
+            print(f"Reintento en {wait} s ...", file=sys.stderr)
+            time.sleep(wait)
+        busy = []
+        for url in urls:
+            try:
+                data = request_json(url, query, config["USER_AGENT"], timeout)
+                break
+            except requests.exceptions.RequestException as error:
+                print(f"Aviso: {url}: {describe_error(error, timeout)}", file=sys.stderr)
+                if is_temporary(error):
+                    busy.append(url)
+        if data is not None:
+            break
+        urls = busy
+
+    if data is None:
         raise ExtractionError(
-            "No se pudo conectar con la API. Revisa tu conexión y API_BASE_URL."
-        ) from error
-    except requests.exceptions.JSONDecodeError as error:
-        raise ExtractionError(f"La respuesta no es un JSON válido: {url}") from error
-    except requests.exceptions.RequestException as error:
-        raise ExtractionError(f"La petición falló: {error}") from error
+            "Ningún servidor entregó los datos. Revisa tu conexión y OVERPASS_URLS, "
+            "o intenta más tarde."
+        )
+
+    # Overpass puede responder 200 con datos incompletos y avisarlo en "remark".
+    if isinstance(data, dict) and data.get("remark"):
+        raise ExtractionError(f"Overpass no completó la consulta: {data['remark']}")
+    return data
 
 
-def transform(raw):
-    """Conserva solo los campos útiles y aplana las estructuras anidadas."""
-    stats = {item["stat"]["name"]: item["base_stat"] for item in raw["stats"]}
-    types = [item["type"]["name"] for item in raw["types"]]
+def categorize(name):
+    """Clasificación aproximada según las palabras del nombre."""
+    text = (name or "").lower()
+    if "centro de salud" in text or "puesto de salud" in text:
+        return "centro_de_salud"
+    if "hospital" in text:
+        return "hospital"
+    if "clínica" in text or "clinica" in text:
+        return "clinica"
+    return "otro"
+
+
+def transform(element):
+    """Conserva solo los campos útiles y unifica etiquetas equivalentes."""
+    tags = element["tags"]
+    # Los nodos traen su coordenada; los polígonos, la de su centro.
+    point = element if element["type"] == "node" else element["center"]
+    street = " # ".join(
+        tags[key] for key in ("addr:street", "addr:housenumber") if key in tags
+    )
+    name = tags.get("name")
     return {
-        "id": raw["id"],
-        "name": raw["name"],
-        "primary_type": types[0],
-        "secondary_type": types[1] if len(types) > 1 else None,
-        "height_m": raw["height"] / 10,  # la API entrega decímetros
-        "weight_kg": raw["weight"] / 10,  # la API entrega hectogramos
-        "base_experience": raw["base_experience"],
-        "hp": stats["hp"],
-        "attack": stats["attack"],
-        "defense": stats["defense"],
-        "special_attack": stats["special-attack"],
-        "special_defense": stats["special-defense"],
-        "speed": stats["speed"],
+        "osm_type": element["type"],
+        "osm_id": element["id"],
+        "name": name,
+        "category": categorize(name),
+        "latitude": point["lat"],
+        "longitude": point["lon"],
+        "address": tags.get("addr:full") or street or None,
+        "phone": tags.get("contact:phone") or tags.get("phone"),
+        "emergency": tags.get("emergency"),
     }
 
 
-def extract(base_url, limit, timeout):
-    """Obtiene el listado y luego el detalle de cada Pokémon."""
-    records = []
-    with requests.Session() as session:
-        listing = get_json(
-            session, f"{base_url}/pokemon", timeout, params={"limit": limit}
-        )
-        try:
-            for item in listing["results"]:
-                try:
-                    raw = get_json(session, item["url"], timeout)
-                except NotFoundError as error:
-                    # Un recurso faltante no impide extraer los demás.
-                    print(f"Aviso: se omite {item['name']}. {error}", file=sys.stderr)
-                    continue
-                records.append(transform(raw))
-        except (KeyError, IndexError, TypeError) as error:
-            raise ExtractionError(
-                f"La respuesta de la API no tiene el formato esperado: {error!r}"
-            ) from error
-
+def extract(config):
+    """Obtiene los elementos y los convierte en registros limpios."""
+    data = fetch(config)
+    try:
+        records = [transform(element) for element in data["elements"]]
+    except (KeyError, TypeError) as error:
+        raise ExtractionError(
+            f"La respuesta no tiene el formato esperado: {error!r}"
+        ) from error
     if not records:
-        raise ExtractionError("La API no devolvió datos para guardar.")
-    return records
+        raise ExtractionError("La consulta no devolvió datos. Revisa OSM_RELATION_ID.")
+    return sorted(records, key=lambda record: (record["osm_type"], record["osm_id"]))
 
 
 def save(records):
@@ -137,9 +203,9 @@ def save(records):
 
 def main():
     try:
-        base_url, limit, timeout = load_config()
-        print(f"Extrayendo {limit} Pokémon desde {base_url} ...")
-        records = extract(base_url, limit, timeout)
+        config = load_config()
+        print("Consultando hospitales en OpenStreetMap ...")
+        records = extract(config)
         save(records)
     except ExtractionError as error:
         print(f"Error: {error}", file=sys.stderr)
